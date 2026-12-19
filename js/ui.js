@@ -1029,7 +1029,7 @@
     if (title) title.textContent = track.title;
     if (artist) artist.textContent = track.artist;
     qualityBadges.forEach((badge) => {
-      const quality = track.audioQuality ? `High quality · ${track.audioQuality}` : '';
+      const quality = track.audioQuality === 'Preview' ? 'Song preview' : (track.audioQuality ? `High quality · ${track.audioQuality}` : '');
       badge.textContent = track.audioQuality || '';
       badge.title = quality;
       badge.hidden = !track.audioQuality;
@@ -1584,18 +1584,20 @@
 
     try {
       const results = await MusicData.searchSaavn(query);
+      if (!container.isConnected) return;
       let html = '';
 
       if (results.tracks.length) {
         html += `<h3>Songs</h3><div class="track-list content-loaded">${results.tracks.map((t, i) => createTrackRow(t, i)).join('')}</div>`;
       }
       if (results.albums.length) {
-        html += `<h3>Albums</h3><div class="cards-row content-loaded"><div class="cards-row-inner">${results.albums.map(a => createCard(a, 'album')).join('')}</div></div>`;
+        html += `<h3>Albums</h3><div class="cards-row content-loaded"><div class="cards-row-inner">${results.albums.slice(0, 8).map(a => createCard(a, 'album')).join('')}</div></div>`;
       }
       if (results.artists.length) {
-        html += `<h3>Artists</h3><div class="cards-row content-loaded"><div class="cards-row-inner">${results.artists.map(a => createArtistCard(a)).join('')}</div></div>`;
+        html += `<h3>Artists</h3><div class="cards-row content-loaded"><div class="cards-row-inner">${results.artists.slice(0, 8).map(a => createArtistCard(a)).join('')}</div></div>`;
       }
 
+      if (results.unavailable) html = '<p class="empty-hint">Music search is temporarily unavailable. Please try again.</p>';
       if (!html) html = `
         <div class="empty-state">
           <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -1636,52 +1638,8 @@
     if (!String(query || '').trim()) return renderRecentSongSearches();
     if (!results) return '';
 
-    const normalize = (value) => String(value || '')
-      .normalize('NFKD')
-      .replace(/\p{M}/gu, '')
-      .toLocaleLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, ' ')
-      .trim();
-    const queryText = normalize(query);
-    const queryTokens = queryText.split(/\s+/).filter(Boolean);
-    if (!queryText) return '<div class="search-dropdown-status">Enter a song, artist, or album name to see matches.</div>';
-
-    const scoreItem = (primary, secondary) => {
-      const title = normalize(primary);
-      const detail = normalize(secondary);
-      const titleWords = title.split(/\s+/).filter(Boolean);
-      const detailWords = detail.split(/\s+/).filter(Boolean);
-      let score = 0;
-
-      if (title === queryText) score += 160;
-      else if (title.startsWith(queryText)) score += 125;
-      else if (titleWords.some(word => word.startsWith(queryText))) score += 100;
-      else if (title.includes(queryText)) score += 78;
-
-      if (detail === queryText) score += 82;
-      else if (detail.startsWith(queryText)) score += 66;
-      else if (detailWords.some(word => word.startsWith(queryText))) score += 52;
-      else if (detail.includes(queryText)) score += 34;
-
-      let matchedTokens = 0;
-      queryTokens.forEach((token) => {
-        if (titleWords.includes(token)) {
-          score += 18;
-          matchedTokens += 1;
-        } else if (titleWords.some(word => word.startsWith(token))) {
-          score += 12;
-          matchedTokens += 1;
-        } else if (detailWords.includes(token)) {
-          score += 9;
-          matchedTokens += 1;
-        } else if (detailWords.some(word => word.startsWith(token))) {
-          score += 6;
-          matchedTokens += 1;
-        }
-      });
-      if (queryTokens.length && matchedTokens === queryTokens.length) score += 24;
-      return score;
-    };
+    if (!SearchRanking.normalize(query)) return '<div class="search-dropdown-status">Enter a song, artist, or album name to see matches.</div>';
+    const scoreItem = (primary, secondary) => SearchRanking.relevance(query, primary, secondary);
 
     const rank = (items, primary, secondary) => (Array.isArray(items) ? items : [])
       .map((item, index) => ({ item, index, score: scoreItem(primary(item), secondary(item)) }))
@@ -1702,7 +1660,7 @@
         esc(text.slice(match.index + match.length));
     };
 
-    const tracks = rank(results.tracks, item => item.title, item => item.artist + ' ' + item.album).slice(0, 5);
+    const tracks = (results.tracks || []).slice(0, 5);
     const albums = rank(results.albums, item => item.title, item => item.artist).slice(0, 3);
     const artists = rank(results.artists, item => item.name, () => '').slice(0, 3);
     const hasResults = tracks.length + albums.length + artists.length > 0;
@@ -1716,7 +1674,7 @@
       ' role="option" aria-selected="false" tabindex="-1" data-search-option="true" id="search-option-' + type + '-' + index + '"';
 
     let html = '<div class="search-dropdown-summary">' +
-      (hasResults ? 'Best matches, ranked by title and artist' :
+      (hasResults ? (results.fuzzy ? 'Close matches for your search' : 'Best matches') :
         (results.unavailable ? 'Search is temporarily unavailable' : 'No close matches found')) +
       '</div>';
 

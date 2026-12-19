@@ -269,7 +269,7 @@
     }
     if (type === 'album') {
       let al = MusicData.getAlbumById(id);
-      if (!al && id.startsWith('saavn-album-')) {
+      if ((!al || !al.complete) && id.startsWith('saavn-album-')) {
         al = await MusicData.getSaavnAlbum(id);
       }
       return al ? al.tracks : [];
@@ -469,7 +469,7 @@
       case 'play-album': {
         const albumId = target.dataset.id;
         let album = MusicData.getAlbumById(albumId);
-        if (!album && albumId.startsWith('saavn-album-')) {
+        if ((!album || !album.complete) && albumId.startsWith('saavn-album-')) {
           album = await MusicData.getSaavnAlbum(albumId);
         }
         if (album && album.tracks && album.tracks.length > 0) {
@@ -761,6 +761,8 @@
     let activeSearchController = null;
     let activeSuggestionIndex = -1;
     const searchResultCache = new Map();
+    document.addEventListener('library:changed', () => searchResultCache.clear());
+    document.addEventListener('library:profilechange', () => searchResultCache.clear());
     const SEARCH_CACHE_TTL_MS = 45000;
     const setDropdownOpen = (isOpen) => {
       if (searchDropdown) searchDropdown.classList.toggle('active', isOpen);

@@ -131,10 +131,17 @@
   let recentlyPlayed = [];
   let recentlySearched = [];
   let activeUserId = null;
+  const remoteArtists = new Map();
+  const remoteAlbums = new Map();
 
   const storageKey = (collection) => activeUserId
     ? `aurafy:${encodeURIComponent(activeUserId)}:${collection}`
     : `pulse_${collection}`;
+
+  const rankSearchTracks = (items, query) => {
+    const profile = SearchRanking.profile(likedSongs, recentlyPlayed, recentlySearched.filter(item => item.audioUrl));
+    return SearchRanking.rankTracks(items, query, { profile });
+  };
 
   const lyricsCacheFingerprint = (text) => {
     let hash = 2166136261;
@@ -269,7 +276,7 @@
     const has320 = song['320kbps'] === true || String(song['320kbps']).toLowerCase() === 'true';
     const urlBitrate = Number((url.match(/(?:_|\b)(\d{2,4})(?:kbps)?(?:\.|\/)/i) || [])[1]) || 0;
     const bitrate = has320 ? 320 : urlBitrate;
-    return { url, quality: bitrate ? `${bitrate} kbps` : '' };
+    return { url, quality: bitrate ? `${bitrate} kbps` : (song.audioQuality || '') };
   };
 
   const mapSaavnTrack = (st) => {
@@ -286,7 +293,10 @@
       audioUrl: audio.url,
       audioQuality: audio.quality,
       source: 'saavn',
-      genre: st.language || 'Pop'
+      language: st.language || '',
+      genre: st.genre || '',
+      popularity: Number(st.popularity) || 0,
+      artistIds: (st.artists || []).map(artist => `saavn-artist-${artist.id}`)
     };
   };
 
@@ -298,7 +308,7 @@
       id: `saavn-album-${albumId}`,
       title: sa.title ? sa.title.replace(/&quot;/g, '"').replace(/&#039;/g, "'") : 'Unknown Album',
       artist: sa.primary_artists || sa.subtitle || 'Unknown Artist',
-      artistId: '',
+      artistId: albumTracks[0]?.artistId || '',
       coverUrl: sa.image || 'https://picsum.photos/seed/default/300/300',
       tracks: albumTracks,
       year: sa.year ? Number(sa.year) : 0,
@@ -458,6 +468,9 @@
       const nextUserId = userId || null;
       if (activeUserId === nextUserId) return;
       activeUserId = nextUserId;
+      remoteArtists.clear();
+      remoteAlbums.clear();
+      saavnSearchCache.clear();
       loadStoredState();
       document.dispatchEvent(new CustomEvent('library:profilechange', { detail: { userId: activeUserId } }));
     },
@@ -526,22 +539,23 @@
     getArtists: () => [...artists],
 
     getTrackById: (id) => [...tracks, ...localTracks].find(t => t.id === id) || null,
-    getAlbumById: (id) => albums.find(a => a.id === id) || null,
-    getArtistById: (id) => artists.find(a => a.id === id) || null,
+    getAlbumById: (id) => albums.find(a => a.id === id) || remoteAlbums.get(id) || null,
+    getArtistById: (id) => artists.find(a => a.id === id) || remoteArtists.get(id) || null,
     getPlaylistById: (id) => [...playlists, ...userPlaylists].find(p => p.id === id) || null,
 
-    getTracksByArtistId: (artistId) => tracks.filter(t => t.artistId === artistId),
-    getAlbumsByArtistId: (artistId) => albums.filter(a => a.artistId === artistId),
+    getTracksByArtistId: (artistId) => [
+      ...tracks.filter(t => t.artistId === artistId),
+      ...[...remoteAlbums.values()].flatMap(album => album.tracks).filter(t => t.artistId === artistId || t.artistIds?.includes(artistId))
+    ].filter((track, index, all) => all.findIndex(t => t.id === track.id) === index),
+    getAlbumsByArtistId: (artistId) => [...albums, ...remoteAlbums.values()].filter(a => a.artistId === artistId || a.tracks.some(t => t.artistIds?.includes(artistId))),
 
     searchLocal: (query) => {
       if (!query) return { tracks: [], albums: [], artists: [] };
-      const q = query.toLowerCase();
       return {
-        tracks: [...tracks, ...localTracks].filter(t =>
-          t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q) || t.album.toLowerCase().includes(q)
-        ),
-        albums: albums.filter(a => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q)),
-        artists: artists.filter(a => a.name.toLowerCase().includes(q))
+        tracks: rankSearchTracks([...tracks, ...localTracks].filter(t =>
+          SearchRanking.matchesAll(query, t.title, [t.artist, t.album].join(' '))), query),
+        albums: albums.filter(a => SearchRanking.matchesAll(query, a.title, a.artist)),
+        artists: artists.filter(a => SearchRanking.matchesAll(query, a.name))
       };
     },
 
@@ -646,7 +660,8 @@
       if (!searchTerm) return { tracks: [], albums: [], artists: [] };
       const cacheKey = searchTerm.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ');
       const cached = saavnSearchCache.get(cacheKey);
-      if (cached && Date.now() - cached.savedAt < SAAVN_SEARCH_CACHE_TTL_MS) return cached.results;
+      if (cached && Date.now() - cached.savedAt < SAAVN_SEARCH_CACHE_TTL_MS)
+        return { ...cached.results, tracks: rankSearchTracks(cached.results.tracks, searchTerm) };
       if (cached) saavnSearchCache.delete(cacheKey);
       const resData = await saavnFetch(`/search/${encodeURIComponent(searchTerm)}`, options);
       if (!resData) return { tracks: [], albums: [], artists: [], unavailable: true };
@@ -657,15 +672,25 @@
       
       // Extract unique albums from tracks
       const albumsMap = new Map();
+      const artistsMap = new Map();
       results.forEach(st => {
+        (st.artists || []).forEach(artist => {
+          if (!artist.id) return;
+          const entry = { id: `saavn-artist-${artist.id}`, name: artist.name, imageUrl: artist.image || st.image, genres: [], bio: '', source: 'saavn' };
+          artistsMap.set(entry.id, entry);
+          remoteArtists.set(entry.id, entry);
+        });
         if (st.album_id && !albumsMap.has(st.album_id)) {
-          albumsMap.set(st.album_id, {
+          const album = {
             id: `saavn-album-${st.album_id}`,
             title: st.album || 'Unknown Album',
-            artist: st.album_artist || st.artists || 'Unknown Artist',
+            artist: st.subtitle || 'Unknown Artist',
+            artistId: st.artist_id ? `saavn-artist-${st.artist_id}` : '',
             coverUrl: st.image || 'https://picsum.photos/seed/default/300/300',
-            source: 'saavn'
-          });
+            source: 'saavn', tracks: tracks.filter(track => track.albumId === `saavn-album-${st.album_id}`)
+          };
+          albumsMap.set(st.album_id, album);
+          if (!remoteAlbums.get(album.id)?.complete) remoteAlbums.set(album.id, album);
         }
       });
       const albums = Array.from(albumsMap.values());
@@ -673,21 +698,23 @@
       const searchResults = {
         tracks,
         albums,
-        artists: [] // Artist extraction omitted for brevity
+        artists: Array.from(artistsMap.values()),
+        fuzzy: Boolean(resData.fuzzy)
       };
       saavnSearchCache.set(cacheKey, { results: searchResults, savedAt: Date.now() });
       if (saavnSearchCache.size > 40) saavnSearchCache.delete(saavnSearchCache.keys().next().value);
-      return searchResults;
+      return { ...searchResults, tracks: rankSearchTracks(tracks, searchTerm) };
     },
 
     getSaavnAlbum: async (albumId) => {
+      const existing = remoteAlbums.get(albumId);
+      if (existing?.complete) return existing;
       const rawId = String(albumId).replace('saavn-album-', '');
       const albumData = await saavnFetch(`/album/${rawId}`);
       if (!albumData) return null;
       const mapped = mapSaavnAlbum(albumData);
-      if (!albums.find(a => a.id === mapped.id)) {
-        albums.push(mapped);
-      }
+      mapped.complete = true;
+      remoteAlbums.set(mapped.id, mapped);
       return mapped;
     },
 

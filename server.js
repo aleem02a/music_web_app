@@ -3,6 +3,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const searchRanking = require('./js/searchRanking');
 const { execFile } = require('child_process');
 
 const PORT = Number(process.env.PORT) || 8000;
@@ -644,6 +645,99 @@ const handleAuthRoute = async (req, res, pathname) => {
   return sendJson(res, 404, { error: 'Unknown account route.' });
 };
 
+const decodeJioText = (value) => String(value || '').replace(/&(?:quot|amp|lt|gt|apos|#\d+|#x[\da-f]+);/gi, entity => {
+  const named = { '&quot;': '"', '&amp;': '&', '&lt;': '<', '&gt;': '>', '&apos;': "'" };
+  const key = entity.toLowerCase();
+  if (named[key]) return named[key];
+  const number = key.startsWith('&#x') ? parseInt(key.slice(3, -1), 16) : Number(key.slice(2, -1));
+  return number > 0 && number <= 0x10ffff ? String.fromCodePoint(number) : entity;
+});
+const mapJioSong = (song) => {
+  const info = song.more_info || {};
+  const artists = info.artistMap?.primary_artists || [];
+  return {
+    id: song.id, title: decodeJioText(song.title),
+    subtitle: artists.map(artist => decodeJioText(artist.name)).filter(Boolean).join(', ') || decodeJioText(song.subtitle),
+    artist_id: artists[0]?.id || '', artists: artists.map(artist => ({ id: artist.id, name: decodeJioText(artist.name), image: artist.image || '' })),
+    album: decodeJioText(info.album), album_id: info.album_id || '',
+    duration: info.duration || 0, image: song.image || '', language: song.language || '',
+    url: info.vlink || '', audioQuality: info.vlink ? 'Preview' : '',
+    popularity: Number(song.play_count) || 0
+  };
+};
+
+const searchJioSaavn = async (res, encodedQuery) => {
+  let query;
+  try { query = decodeURIComponent(encodedQuery).trim(); }
+  catch (_) { return sendJson(res, 400, { error: 'Invalid search query.' }); }
+  if (!query || query.length > 200) return sendJson(res, 400, { error: 'Search must be 1 to 200 characters.' });
+
+  const signal = AbortSignal.timeout(15000);
+  const fetchSongs = async (term) => {
+    const url = new URL('https://www.jiosaavn.com/api.php');
+    url.search = new URLSearchParams({
+      __call: 'search.getResults', q: term, n: '20', p: '1',
+      ctx: 'web6dot0', api_version: '4', _format: 'json', _marker: '0'
+    }).toString();
+    let response;
+    try { response = await fetch(url, { signal }); }
+    catch (error) {
+      if (signal.aborted) throw error;
+      response = await fetch(url, { signal });
+    }
+    if (!response.ok) throw new Error(`JioSaavn returned ${response.status}`);
+    const data = await response.json();
+    if (!Array.isArray(data.results)) throw new Error('Unexpected search response');
+    return data.results;
+  };
+  try {
+    let songs = await fetchSongs(query);
+    let fuzzy = false;
+    if (!songs.length) {
+      const terms = [...new Set(searchRanking.words(query).filter(word => word.length >= 3))]
+        .sort((a, b) => b.length - a.length);
+      const alternatives = terms.length > 1 ? terms.slice(0, 2)
+        : terms.length && terms[0].length >= 4
+          ? [...new Set([terms[0].slice(0, -1), terms[0].slice(0, Math.max(3, terms[0].length - 2))])]
+          : [];
+      const batches = await Promise.allSettled(alternatives.map(fetchSongs));
+      if (batches.length && batches.every(batch => batch.status === 'rejected')) throw batches[0].reason;
+      songs = [...new Map(batches.flatMap(batch => batch.status === 'fulfilled' ? batch.value : [])
+        .filter(song => song && song.id && searchRanking.matchesAll(query, decodeJioText(song.title),
+          decodeJioText([song.subtitle, song.more_info?.album].filter(Boolean).join(' '))))
+        .map(song => [song.id, song])).values()];
+      fuzzy = songs.length > 0;
+    }
+    const results = songs.filter(song => song && song.id).map(mapJioSong);
+    return sendJson(res, 200, { results, fuzzy });
+  } catch (error) {
+    console.warn('[Music search]', error.message);
+    return sendJson(res, 502, { error: 'Music search service is unavailable. Please try again.' });
+  }
+};
+
+const getJioAlbum = async (res, id) => {
+  if (!/^\d{1,20}$/.test(id)) return sendJson(res, 400, { error: 'Invalid album ID.' });
+  const url = new URL('https://www.jiosaavn.com/api.php');
+  url.search = new URLSearchParams({
+    __call: 'content.getAlbumDetails', albumid: id,
+    ctx: 'web6dot0', api_version: '4', _format: 'json', _marker: '0'
+  }).toString();
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error('Album service unavailable');
+    const album = await response.json();
+    if (!album.id || !Array.isArray(album.list)) throw new Error('Album not found');
+    return sendJson(res, 200, {
+      id: album.id, title: decodeJioText(album.title), primary_artists: decodeJioText(album.subtitle),
+      image: album.image, year: album.year, songs: album.list.filter(song => song.id).map(mapJioSong)
+    });
+  } catch (error) {
+    console.warn('[Music album]', error.message);
+    return sendJson(res, 502, { error: 'Album is temporarily unavailable.' });
+  }
+};
+
 const proxyGet = (res, pathname) => {
   const upstream = https.request({
     hostname: 'saavn-api.vercel.app',
@@ -897,6 +991,10 @@ const server = http.createServer(async (req, res) => {
   if (pathname.startsWith('/api/')) {
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
     const musicPath = pathname.replace(/^\/api/, '');
+    const searchMatch = /^\/search\/([^/]+)$/.exec(musicPath);
+    if (searchMatch) return searchJioSaavn(res, searchMatch[1]);
+    const albumMatch = /^\/album\/([^/]+)$/.exec(musicPath);
+    if (albumMatch) return getJioAlbum(res, albumMatch[1]);
     if (!/^\/(search|album|lyrics)\/[A-Za-z0-9%._~-]{1,500}$/.test(musicPath)) {
       return sendJson(res, 404, { error: 'Unknown music API route.' });
     }
